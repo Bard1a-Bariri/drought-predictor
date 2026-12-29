@@ -8,6 +8,11 @@ from torchvision import transforms
 import gdown
 from weasyprint import HTML
 import altair as alt
+import requests
+import pandas as pd
+from datetime import date, timedelta
+import tifffile
+import urllib.request
 
 @st.cache_resource
 def download_and_load_models():
@@ -35,6 +40,30 @@ def download_and_load_models():
         gdown.download(id=sat_id, output=sat_path, quiet=False)
 
 download_and_load_models()
+
+def fetch_open_meteo_history(lat: float, lon: float, months: int = 6):
+    end_date = date.today() - timedelta(days=5) 
+    start_date = end_date - timedelta(days=months * 30)
+
+    url = "https://archive-api.open-meteo.com/v1/archive"
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "daily": "precipitation_sum,soil_moisture_0_to_7cm_mean",
+        "timezone": "auto",
+    }
+    resp = requests.get(url, params=params, timeout=15)
+    resp.raise_for_status()
+    daily = resp.json()["daily"]
+
+    df = pd.DataFrame({
+        "date": pd.to_datetime(daily["time"]),
+        "precip_mm": daily["precipitation_sum"],
+        "soil_moisture": daily["soil_moisture_0_to_7cm_mean"],
+    }).dropna()
+    return df
 
 from model import (
     GroundDroughtModel,
@@ -72,7 +101,6 @@ def load_ground_model():
     missing, unexpected = [], []
     try:
         checkpoint = torch.load("ground_water_stress.pth", map_location=DEVICE, weights_only=False)
-        # Unwrap if the file is a full training checkpoint dict rather than a raw state_dict
         state_dict = checkpoint.get("model_state_dict", checkpoint.get("state_dict", checkpoint))
         
         result = model.load_state_dict(state_dict, strict=False)
@@ -169,7 +197,7 @@ def generate_pdf_report(region_name, risk_tier, risk_percentage, steps, loss_rat
 st.title("🌾 TerraSight AI Platform")
 st.markdown("---")
 
-tab1, tab2 = st.tabs(["🌿 Ground Assessment", "🛰️ Satellite Assessment"])
+tab1, tab2, tab3 = st.tabs(["🌿 Ground Assessment", "🛰️ Satellite Assessment", "Historical Trends"])
 
 with tab1:
     st.header("Ground Drought Calculator")
@@ -249,28 +277,70 @@ with tab2:
     st.header("Satellite Landscape Index")
     st.write("Upload a satellite tile image to determine grazing land capacity.")
 
-    sat_file = st.file_uploader("Upload Satellite Tile (JPG/PNG)", type=["jpg", "jpeg", "png"], key="sat_uploader")
+    input_mode = st.radio(
+        "Select Input Mode",
+        [
+            "10-Band Sentinel-2 GeoTIFF (.tif / .tiff) — Validated",
+            "RGB Approximation Mode (Demo Only)"
+        ],
+        horizontal=False
+    )
 
-    if sat_file is not None:
-        raw_sat_img = Image.open(sat_file).convert("RGB")
+    input_satellite_tensor = None
+    raw_sat_img = None
+    sat_file_uploaded = False
+
+    if input_mode.startswith("10-Band"):
+        sat_file = st.file_uploader("Upload 10-Band Sentinel-2 Tile (.tif)", type=["tif", "tiff"], key="sat_uploader_tif")
+        if sat_file is not None:
+            import tifffile
+            import numpy as np
+            
+            arr = tifffile.imread(sat_file).astype(np.float32)
+            
+            if arr.ndim == 3 and arr.shape[-1] == 10 and arr.shape[0] != 10:
+                arr = np.transpose(arr, (2, 0, 1))
+                
+            if arr.shape[0] != 10:
+                st.error(f"Expected 10 spectral bands, got {arr.shape[0]}. Please upload a valid Sentinel-2 file.")
+            else:
+                if arr.max() > 1.5:
+                    arr = arr / 10000.0
+                arr = np.clip(arr, 0.0, 1.0)
+                input_satellite_tensor = torch.from_numpy(arr).unsqueeze(0).to(DEVICE)
+                
+
+                rgb_preview = np.transpose(arr[[3, 2, 0], :, :], (1, 2, 0))
+                rgb_preview = np.clip(rgb_preview * 3.0, 0, 1) * 255.0
+                raw_sat_img = Image.fromarray(rgb_preview.astype(np.uint8))
+                sat_file_uploaded = True
+
+    else:
+        st.warning("⚠️ **RGB Approximation Mode (Demo Only):** Standard JPG/PNG photos lack near-infrared/moisture bands. True 10-band Sentinel-2 `.tif` input is required for validated model accuracy.")
+        sat_file = st.file_uploader("Upload Satellite Tile (JPG/PNG)", type=["jpg", "jpeg", "png"], key="sat_uploader_rgb")
+
+        if sat_file is not None:
+            raw_sat_img = Image.open(sat_file).convert("RGB")
+            
+            rgb_tensor = SATELLITE_TRANSFORM(raw_sat_img)
+            R = rgb_tensor[0:1, :, :]
+            G = rgb_tensor[1:2, :, :]
+            B = rgb_tensor[2:3, :, :]
+
+            NIR = G * 2.0        
+            SWIR1 = G * 0.5      
+            SWIR2 = R * 0.3      
+
+            ten_band_tensor = torch.cat([B, B, G, R, NIR, SWIR1, SWIR2, G, B, R], dim=0)
+            input_satellite_tensor = ten_band_tensor.unsqueeze(0).to(DEVICE)
+            sat_file_uploaded = True
+
+    if sat_file_uploaded and input_satellite_tensor is not None and raw_sat_img is not None:
         col1, col2 = st.columns(2)
         
         with col1:
             st.subheader("Uploaded Tile")
             st.image(raw_sat_img, use_container_width=True)
-
-        rgb_tensor = SATELLITE_TRANSFORM(raw_sat_img)
-
-        R = rgb_tensor[0:1, :, :]
-        G = rgb_tensor[1:2, :, :]
-        B = rgb_tensor[2:3, :, :]
-
-        NIR = G * 2.0        
-        SWIR1 = G * 0.5      
-        SWIR2 = R * 0.3      
-
-        ten_band_tensor = torch.cat([B, B, G, R, NIR, SWIR1, SWIR2, G, B, R], dim=0)
-        input_satellite_tensor = ten_band_tensor.unsqueeze(0).to(DEVICE)
 
         if st.button("Run Satellite Analysis", type="primary"):
             with st.spinner("Processing spectral array & computing temporal trends..."):
@@ -309,7 +379,6 @@ with tab2:
                         "Rest paddocks evenly: Let grazed sections fully recover for 20-30 days before letting livestock back on them to build up root depth."
                     ]
 
-                ts_df, delta_ndvi = generate_time_series_data(drought_risk_score)
 
                 st.session_state["sat_results"] = {
                     "drought_percentage": drought_percentage,
@@ -318,9 +387,7 @@ with tab2:
                     "status_tier": status_tier,
                     "status_color": status_color,
                     "probs": probs,
-                    "next_steps": next_steps,
-                    "ts_df": ts_df,
-                    "delta_ndvi": delta_ndvi
+                    "next_steps": next_steps
                 }
 
         if "sat_results" in st.session_state:
@@ -356,38 +423,6 @@ with tab2:
             st.image(s_res["gradcam_img"], use_container_width=True)
 
             st.markdown("---")
-            st.subheader("📈 6-Month Time-Series Trend & Velocity")
-
-            col_ts1, col_ts2 = st.columns([2, 1])
-            with col_ts1:
-                df_melted = s_res["ts_df"].melt(id_vars=["Month"], var_name="Metric", value_name="NDVI")
-
-                chart = (
-                    alt.Chart(df_melted)
-                    .mark_line(point=True)
-                    .encode(
-                        x=alt.X("Month:N", sort=None, title="Timeline"),
-                        y=alt.Y("NDVI:Q", scale=alt.Scale(domain=[0, 1.0]), title="NDVI Score"),
-                        color=alt.Color("Metric:N", scale=alt.Scale(range=["#94a3b8", "#0284c7"]))
-                    )
-                    .properties(height=300)
-                )
-
-                st.altair_chart(chart, use_container_width=True)
-
-            with col_ts2:
-                st.metric(
-                    label="Drought Speed Index (ΔNDVI / Δt)",
-                    value=f"{s_res['delta_ndvi']:.3f}",
-                    delta=f"{s_res['delta_ndvi']:.3f}",
-                    delta_color="inverse"
-                )
-                if s_res['delta_ndvi'] < -0.05:
-                    st.warning("⚠️ **Accelerated Aridification:** Vegetation deterioration is progressing faster than seasonal baselines.")
-                else:
-                    st.info("ℹ️ **Stable Trajectory:** Rate of change aligns with standard seasonal transition.")
-
-            st.markdown("---")
             st.subheader("📋 Recommended Next Steps")
             for step in s_res['next_steps']:
                 st.markdown(f"* {step}")
@@ -397,7 +432,6 @@ with tab2:
                 s_res['status_tier'], 
                 s_res['drought_percentage'], 
                 s_res['next_steps'],
-                s_res['delta_ndvi']
             )
             st.download_button(
                 label="📄 Export Satellite Assessment PDF",
@@ -405,3 +439,59 @@ with tab2:
                 file_name="satellite_drought_report.pdf",
                 mime="application/pdf"
             )
+with tab3:
+    st.header("Real-Time Environmental & Vegetation Trends")
+
+    st.subheader("6-Month Field Trend (Real Environmental Data)")
+    col1, col2 = st.columns(2)
+    lat = col1.number_input("Latitude", value=45.4215, format="%.4f")
+    lon = col2.number_input("Longitude", value=-75.6972, format="%.4f")
+
+    if st.button("Load 6-Month Open-Meteo Data"):
+        with st.spinner("Fetching historical soil moisture & rainfall..."):
+            hist_df = fetch_open_meteo_history(lat, lon)
+            if not hist_df.empty:
+                st.line_chart(hist_df.set_index("date")[["soil_moisture"]])
+                st.bar_chart(hist_df.set_index("date")[["precip_mm"]])
+
+                x = np.arange(len(hist_df))
+                slope, _ = np.polyfit(x, hist_df["soil_moisture"].values, 1)
+                st.metric("Soil Moisture Trend (per day)", f"{slope:+.6f} m³/m³")
+                st.caption("Source: Open-Meteo Historical Weather Archive")
+
+    st.divider()
+
+    st.subheader("Historical Satellite Tile Trend (Real NDVI Slope)")
+    tile_files = st.file_uploader(
+        "Upload 2 to 6 dated 10-band Sentinel-2 tiles (.tif)",
+        type=["tif", "tiff"],
+        accept_multiple_files=True,
+    )
+    if tile_files and 2 <= len(tile_files) <= 6:
+        records = []
+        for i, f in enumerate(tile_files):
+            arr = tifffile.imread(f).astype(np.float32)
+            if arr.ndim == 3 and arr.shape[-1] == 10 and arr.shape[0] != 10:
+                arr = np.transpose(arr, (2, 0, 1))
+            if arr.shape[0] != 10:
+                st.warning(f"Skipping {f.name}: expected 10 bands, got {arr.shape}.")
+                continue
+
+            red = arr[2]   # B4 (Red)
+            nir = arr[6]   # B8 (Near-Infrared)
+            ndvi = (nir - red) / (nir + red + 1e-6)
+            mean_ndvi = float(np.nanmean(np.clip(ndvi, -1.0, 1.0)))
+
+            d = st.date_input(f"Capture date for {f.name}", value=date.today() - timedelta(days=30 * (len(tile_files) - i)), key=f"date_{i}")
+            records.append({"date": pd.to_datetime(d), "file": f.name, "mean_ndvi": mean_ndvi})
+
+        if len(records) >= 2:
+            ndvi_df = pd.DataFrame(records).sort_values("date")
+            st.line_chart(ndvi_df.set_index("date")[["mean_ndvi"]])
+
+            days = (ndvi_df["date"] - ndvi_df["date"].min()).dt.days.values
+            if days.max() > 0:
+                ndvi_slope, _ = np.polyfit(days, ndvi_df["mean_ndvi"].values, 1)
+                st.metric("NDVI Slope (per 30 days)", f"{ndvi_slope * 30:+.4f}")
+    elif tile_files:
+        st.info("Please upload between 2 and 6 .tif tiles to compute a real multi-date trend.")
